@@ -2,18 +2,20 @@ import { action, mutation, query } from "./_generated/server";
 import { v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 
-// ─── AI GENERATION ──────────────────────────────────────────────
+// ─── AI GENERATION (ZERO-MAINTENANCE MULTI-PROVIDER) ──────────────
+// None of these require manual model updates when providers release new versions:
+// 1. Google Gemini: Uses official rolling aliases (gemini-flash-lite-latest, gemini-flash-latest)
+//    Google auto-points these to their newest stable free Flash model.
+// 2. Groq: Dynamically queries Groq's /openai/v1/models endpoint to pick active chat models.
+// 3. OpenRouter: Uses openrouter/free meta-router which maintains the free pool on their side.
 
-// Ordered by reliability / quota. Keep several `:free` models so a
-// single upstream 429 doesn't take down generation.
-const MODEL_FALLBACKS = [
-  "apodex/apodex-1.1-mini:free",
-  "deepseek/deepseek-v4-flash:free",
-  "minimax/minimax-m2.5:free",
-  "google/gemma-4-31b-it:free",
-  "meta-llama/llama-3.3-70b-instruct:free",
-  "qwen/qwen3-235b-a22b:free",
-  "mistralai/mistral-small-3.1-24b-instruct:free",
+const GEMINI_MODELS = [
+  "gemini-flash-lite-latest",
+  "gemini-flash-latest",
+];
+
+const OPENROUTER_MODELS = [
+  "openrouter/free",
 ];
 
 function sleep(ms: number) {
@@ -27,92 +29,20 @@ function isRateLimitError(message: string) {
     m.includes("rate-limited") ||
     m.includes("rate limited") ||
     m.includes("too many requests") ||
-    m.includes("temporarily rate-limited")
+    m.includes("temporarily rate-limited") ||
+    m.includes("resource_exhausted")
   );
 }
 
-async function callOpenRouter(
-  apiKey: string,
-  model: string,
-  systemPrompt: string,
-  userPrompt: string,
-) {
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      // OpenRouter recommends these; missing referer/title can mean
-      // stricter rate limits on free-tier keys.
-      "HTTP-Referer": "https://quiz-ai.app",
-      "X-Title": "Quiz AI",
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
-      temperature: 0.7,
-      max_tokens: 4000,
-      response_format: { type: "json_object" },
-    }),
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(`${response.status} ${response.statusText}${body ? ` — ${body.slice(0, 500)}` : ""}`);
-  }
-
-  return response.json();
-}
-
-// Retry a single model a few times on 429s with exponential backoff
-// before moving on to the next fallback model.
-async function callModelWithRetries(
-  apiKey: string,
-  model: string,
-  systemPrompt: string,
-  userPrompt: string,
-  maxRetries = 2,
-) {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await callOpenRouter(apiKey, model, systemPrompt, userPrompt);
-    } catch (e) {
-      lastError = e;
-      const message = (e as Error)?.message ?? "";
-      // Only retry rate limits — other errors (401, 400, bad JSON)
-      // won't fix themselves by retrying the same model.
-      if (isRateLimitError(message) && attempt < maxRetries) {
-        const backoffMs = 2000 * (attempt + 1);
-        console.warn(
-          `Model ${model} rate-limited (attempt ${attempt + 1}/${maxRetries + 1}), retrying in ${backoffMs}ms...`
-        );
-        await sleep(backoffMs);
-        continue;
-      }
-      throw e;
-    }
-  }
-  throw lastError as Error;
-}
-
-function parseQuizResponse(data: any, optionCount: number) {
-  const content: string | undefined = data?.choices?.[0]?.message?.content?.trim();
-  if (!content) {
-    throw new Error("Model returned an empty response. Trying next model...");
-  }
-
-  let cleaned = content;
+function parseQuizJson(rawText: string) {
+  let cleaned = rawText.trim();
   if (cleaned.startsWith("```json")) {
     cleaned = cleaned.replace(/^```json\s*/, "").replace(/\s*```$/, "");
   } else if (cleaned.startsWith("```")) {
     cleaned = cleaned.replace(/^```\s*/, "").replace(/\s*```$/, "");
   }
 
-  // Models sometimes wrap JSON in prose — extract the JSON object/array.
+  // Models sometimes wrap JSON in prose — extract the JSON object/array
   const jsonStart = Math.min(
     ...["{", "["].map((c) => {
       const i = cleaned.indexOf(c);
@@ -130,7 +60,7 @@ function parseQuizResponse(data: any, optionCount: number) {
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    throw new Error("Model returned invalid JSON. Trying next model...");
+    throw new Error("Model returned invalid JSON.");
   }
 
   let result: {
@@ -165,6 +95,160 @@ function parseQuizResponse(data: any, optionCount: number) {
   return result;
 }
 
+// ─── 1. GOOGLE GEMINI PROVIDER ──────────────────────────────────
+async function callGemini(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemPrompt }],
+      },
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.7,
+        responseMimeType: "application/json",
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`Gemini (${model}) ${response.status}: ${body.slice(0, 300)}`);
+  }
+
+  const data = await response.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) {
+    throw new Error(`Gemini (${model}) returned an empty candidate`);
+  }
+  return parseQuizJson(text);
+}
+
+// ─── 2. GROQ PROVIDER (DYNAMIC MODEL DISCOVERY) ────────────────
+async function getActiveGroqModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const active = (data?.data ?? [])
+        .filter((m: any) => {
+          const id = (m.id ?? "").toLowerCase();
+          return (
+            m.active !== false &&
+            !id.includes("whisper") &&
+            !id.includes("guard") &&
+            !id.includes("embed") &&
+            !id.includes("vision")
+          );
+        })
+        // Sort newest models first based on Groq's creation timestamp
+        .sort((a: any, b: any) => (b.created ?? 0) - (a.created ?? 0))
+        .map((m: any) => m.id as string);
+
+      if (active.length > 0) {
+        return active;
+      }
+    }
+  } catch (err) {
+    console.warn("[AI] Groq dynamic model list fetch failed:", err);
+  }
+  return [];
+}
+
+async function callGroq(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+) {
+  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      temperature: 0.7,
+      response_format: { type: "json_object" },
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`Groq (${model}) ${response.status}: ${body.slice(0, 300)}`);
+  }
+
+  const data = await response.json();
+  const text = data?.choices?.[0]?.message?.content;
+  if (!text) {
+    throw new Error(`Groq (${model}) returned an empty response`);
+  }
+  return parseQuizJson(text);
+}
+
+// ─── 3. OPENROUTER PROVIDER ─────────────────────────────────────
+async function callOpenRouter(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+) {
+  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "https://quiz-ai.app",
+      "X-Title": "Quiz AI",
+    },
+    body: JSON.stringify({
+      model,
+      models: [model, "openrouter/free"],
+      provider: {
+        require_parameters: true, // Only route to models supporting json_object
+      },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      temperature: 0.7,
+      max_tokens: 4000,
+      response_format: { type: "json_object" },
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`OpenRouter (${model}) ${response.status}: ${body.slice(0, 300)}`);
+  }
+
+  const data = await response.json();
+  const text = data?.choices?.[0]?.message?.content;
+  if (!text) {
+    throw new Error(`OpenRouter (${model}) returned an empty response`);
+  }
+  return parseQuizJson(text);
+}
+
 export const generateQuiz = action({
   args: {
     prompt: v.string(),
@@ -177,9 +261,14 @@ export const generateQuiz = action({
       throw new Error("Unauthenticated call to generateQuiz");
     }
 
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("Missing OpenRouter API Key");
+    const geminiKey = process.env.GEMINI_API_KEY;
+    const groqKey = process.env.GROQ_API_KEY;
+    const openRouterKey = process.env.OPENROUTER_API_KEY;
+
+    if (!geminiKey && !groqKey && !openRouterKey) {
+      throw new Error(
+        "No AI API keys configured. Please configure at least one of: GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY in Convex environment variables."
+      );
     }
 
     const optionCount = args.numOptions ?? 4;
@@ -199,29 +288,65 @@ Each question object must have exactly these keys:
     let lastError: Error | null = null;
     let rateLimitedCount = 0;
 
-    for (const model of MODEL_FALLBACKS) {
-      try {
-        const data = await callModelWithRetries(apiKey, model, systemPrompt, args.prompt);
-        return parseQuizResponse(data, optionCount);
-      } catch (e) {
-        lastError = e as Error;
-        if (isRateLimitError(lastError.message)) rateLimitedCount++;
-        console.warn(`Model ${model} failed, trying next fallback...`, lastError.message);
-        // Small stagger between different models so we don't slam
-        // OpenRouter with back-to-back requests on a throttled key.
-        await sleep(1000);
+    // ── 1. Try Google Gemini (highest stability, dedicated free tier)
+    if (geminiKey) {
+      for (const model of GEMINI_MODELS) {
+        try {
+          const quiz = await callGemini(geminiKey, model, systemPrompt, args.prompt);
+          console.log(`[AI] Quiz generated via Gemini (${model})`);
+          return quiz;
+        } catch (e) {
+          lastError = e as Error;
+          if (isRateLimitError(lastError.message)) rateLimitedCount++;
+          console.warn(`[AI] Gemini ${model} failed, falling back:`, lastError.message);
+          await sleep(500);
+        }
       }
     }
 
-    // All fallbacks exhausted — give the user an actionable message
-    // instead of a raw "All AI models failed ... 429 ..." dump.
+    // ── 2. Try Groq (blazing fast, dynamic active chat model list)
+    if (groqKey) {
+      const groqModels = await getActiveGroqModels(groqKey);
+      for (const model of groqModels) {
+        try {
+          const quiz = await callGroq(groqKey, model, systemPrompt, args.prompt);
+          console.log(`[AI] Quiz generated via Groq (${model})`);
+          return quiz;
+        } catch (e) {
+          lastError = e as Error;
+          if (isRateLimitError(lastError.message)) rateLimitedCount++;
+          console.warn(`[AI] Groq ${model} failed, falling back:`, lastError.message);
+          await sleep(500);
+        }
+      }
+    }
+
+    // ── 3. Try OpenRouter (openrouter/free auto-router)
+    if (openRouterKey) {
+      for (const model of OPENROUTER_MODELS) {
+        try {
+          const quiz = await callOpenRouter(openRouterKey, model, systemPrompt, args.prompt);
+          console.log(`[AI] Quiz generated via OpenRouter (${model})`);
+          return quiz;
+        } catch (e) {
+          lastError = e as Error;
+          if (isRateLimitError(lastError.message)) rateLimitedCount++;
+          console.warn(`[AI] OpenRouter ${model} failed, falling back:`, lastError.message);
+          await sleep(500);
+        }
+      }
+    }
+
     if (rateLimitedCount > 0) {
       throw new Error(
-        "AI is busy right now (rate limited). Please wait ~30 seconds and try again."
+        "All configured AI providers are currently rate-limited or busy. Please wait ~30 seconds and try again."
       );
     }
-    throw new Error("All AI models failed to generate quiz. Last error: " + (lastError?.message ?? "unknown"));
-  }
+
+    throw new Error(
+      "All AI providers failed to generate quiz. Last error: " + (lastError?.message ?? "unknown")
+    );
+  },
 });
 
 // ─── SAVE QUIZ ──────────────────────────────────────────────────

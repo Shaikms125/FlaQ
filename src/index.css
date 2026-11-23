@@ -127,3 +127,30 @@
     @apply font-sans;
     }
 }
+
+@layer utilities {
+  .wb-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  .wb-scroll::-webkit-scrollbar {
+    height: 4px;
+    width: 4px;
+  }
+  .wb-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .wb-scroll::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 9999px;
+  }
+  .wb-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--muted-foreground);
+  }
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}

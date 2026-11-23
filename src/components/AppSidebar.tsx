@@ -83,7 +83,7 @@ export default function AppSidebar() {
   const [deleteTarget, setDeleteTarget] = useState<SidebarQuiz | null>(null)
 
   const recentQuizzes = quizzesResult?.page.slice(0, 4) ?? []
-  const recentClasses = classes?.slice(0, 4) ?? []
+  const recentClasses = classes?.filter((c): c is NonNullable<typeof c> => c !== null).slice(0, 4) ?? []
 
   const copyInviteCode = async (cls: SidebarClass) => {
     try {

@@ -1,14 +1,19 @@
-import { useParams, Link } from "react-router-dom";
-import { toast } from "sonner";
-import { useQuery, useMutation } from "convex/react";
+import { useState } from "react";
+import { useParams, useNavigate } from "react-router-dom";
+import { useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
+import type { PostPayload } from "../../convex/stream";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Table,
   TableBody,
@@ -17,13 +22,27 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { LayoutDashboard, Users, Activity, Play, Edit, BarChart, Plus, Trash } from "lucide-react";
+import {
+  Activity, FileText, ListChecks, Megaphone, Plus, Presentation, Settings, Users, Vote,
+} from "lucide-react";
 import { TeacherAnalytics } from "@/components/classes/TeacherAnalytics";
 import { StudentProgress } from "@/components/classes/StudentProgress";
+import { ClassBoards } from "@/components/classes/ClassBoards";
+import { ClassStream } from "@/components/classes/ClassStream";
+import { CreatePostDialog } from "@/components/classes/CreatePostDialog";
+import { CreatePollDialog } from "@/components/classes/CreatePollDialog";
+import { StreamSettingsDialog } from "@/components/classes/StreamSettingsDialog";
 
 export default function ClassDetail() {
   const { classId } = useParams<{ classId: Id<"classes"> }>();
-  const deleteQuiz = useMutation(api.quiz.deleteQuiz);
+  const navigate = useNavigate();
+
+  const [composer, setComposer] = useState<{
+    open: boolean;
+    editPost: PostPayload | null;
+  }>({ open: false, editPost: null });
+  const [pollOpen, setPollOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const data = useQuery(api.classes.getClassDetails, {
     classId: classId as Id<"classes">,
@@ -39,137 +58,111 @@ export default function ClassDetail() {
     );
   }
 
-  const { name, description, role, roster, quizzes } = data;
+  const { name, description, role, roster } = data;
   const isTeacher = role === "teacher";
+  const studentsCanPost = data.studentsCanPost ?? false;
+  const studentsCanComment = data.studentsCanComment ?? true;
 
   return (
-    <div className="container mx-auto py-8 max-w-7xl px-4 md:px-6">
-      <div className="mb-8 flex flex-col md:flex-row md:items-end justify-between gap-6">
-        <div>
-          <div className="flex items-center gap-3 mb-2">
-            <h1 className="text-3xl font-bold tracking-tight">{name}</h1>
-            <Badge variant={isTeacher ? "default" : "secondary"}>
+    <div className="container mx-auto py-4 sm:py-6 max-w-7xl px-4 md:px-6">
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2.5">
+            <h1 className="truncate text-2xl font-bold tracking-tight sm:text-3xl">{name}</h1>
+            <Badge className="shrink-0" variant={isTeacher ? "default" : "secondary"}>
               {isTeacher ? "Teacher" : "Student"}
             </Badge>
           </div>
-          {description && <p className="text-muted-foreground max-w-2xl">{description}</p>}
+          {description && (
+            <p className="mt-1 max-w-2xl text-sm text-muted-foreground sm:text-base">{description}</p>
+          )}
         </div>
 
-        {isTeacher && (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-            <button 
-              onClick={() => {
-                navigator.clipboard.writeText(data.inviteCode);
-                toast.success("Invite code copied to clipboard!");
-              }}
-              className="flex flex-col items-center sm:items-end gap-1 px-4 py-2 bg-muted/50 rounded-lg border border-border/50 hover:bg-muted transition-colors cursor-pointer group w-full sm:w-auto"
-              title="Click to copy invite code"
-            >
-              <span className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground group-hover:text-primary transition-colors">Class Invite Code</span>
-              <span className="text-xl font-mono font-bold text-primary tracking-widest">{data.inviteCode}</span>
-            </button>
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {isTeacher ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button size="sm" className="gap-1.5">
+                    <Plus size={15} /> Create
+                  </Button>
+                }
+              />
+              <DropdownMenuContent align="end" className="w-44">
+                <DropdownMenuItem
+                  onClick={() => setComposer({ open: true, editPost: null })}
+                >
+                  <FileText size={14} /> Post
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setPollOpen(true)}>
+                  <Vote size={14} /> Poll
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() => navigate(`/generate?classId=${classId}`)}
+                >
+                  <ListChecks size={14} /> Class quiz
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            studentsCanPost && (
+              <Button
+                size="sm"
+                className="gap-1.5"
+                onClick={() => setComposer({ open: true, editPost: null })}
+              >
+                <Plus size={15} /> Post
+              </Button>
+            )
+          )}
+          {isTeacher && (
             <Button
-              className="h-12 px-6 gap-2 font-semibold w-full sm:w-auto"
-              render={
-                <Link to={`/generate?classId=${classId}`}>
-                  <Plus size={20} /> Create Class Quiz
-                </Link>
-              }
-            />
-          </div>
-        )}
+              size="sm"
+              variant="ghost"
+              className="gap-1.5"
+              aria-label="Class settings"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings size={15} />
+              <span className="hidden sm:inline">Settings</span>
+            </Button>
+          )}
+        </div>
       </div>
 
       <Tabs defaultValue="stream" className="w-full">
-        <TabsList className="mb-6 h-auto min-h-12 bg-muted/30 p-1 flex-wrap sm:flex-nowrap justify-start overflow-x-auto">
-          <TabsTrigger value="stream" className="flex items-center gap-2 text-sm sm:text-base px-4 sm:px-6 py-2">
-            <LayoutDashboard size={18} /> Quizzes
+        <TabsList className="no-scrollbar mb-3 sm:mb-4 h-auto min-h-12 w-full sm:w-fit bg-muted/30 p-1 flex-nowrap justify-start overflow-x-auto group-data-horizontal/tabs:h-auto">
+          <TabsTrigger value="stream" className="flex-1 flex-col gap-1 px-1 py-2 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-6 sm:text-base">
+            <Megaphone size={18} />
+            Stream
           </TabsTrigger>
-          <TabsTrigger value="members" className="flex items-center gap-2 text-sm sm:text-base px-4 sm:px-6 py-2">
-            <Users size={18} /> Members
+          <TabsTrigger value="boards" className="flex-1 flex-col gap-1 px-1 py-2 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-6 sm:text-base">
+            <Presentation size={18} />
+            <span className="sm:hidden">Boards</span>
+            <span className="hidden sm:inline">Whiteboards</span>
           </TabsTrigger>
-          <TabsTrigger value="analytics" className="flex items-center gap-2 text-sm sm:text-base px-4 sm:px-6 py-2 whitespace-nowrap">
-            <Activity size={18} /> {isTeacher ? "Class Analytics" : "My Progress"}
+          <TabsTrigger value="members" className="flex-1 flex-col gap-1 px-1 py-2 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-6 sm:text-base">
+            <Users size={18} />
+            Members
+          </TabsTrigger>
+          <TabsTrigger value="analytics" className="flex-1 flex-col gap-1 px-1 py-2 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-6 sm:text-base">
+            <Activity size={18} />
+            <span className="sm:hidden">{isTeacher ? "Analytics" : "Progress"}</span>
+            <span className="hidden sm:inline">{isTeacher ? "Class Analytics" : "My Progress"}</span>
           </TabsTrigger>
         </TabsList>
 
         <TabsContent value="stream">
-          <div className="grid gap-4">
-            {quizzes.length === 0 ? (
-              <Card className="py-12 text-center bg-muted/20 border-dashed">
-                <CardDescription className="text-lg">No quizzes assigned to this class yet.</CardDescription>
-              </Card>
-            ) : (
-              quizzes.filter((q): q is NonNullable<typeof q> => !!q).map((quiz) => (
-                <Card key={quiz._id} className="hover:border-primary/30 transition-colors">
-                  <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2">
-                    <div className="min-w-0 flex-1">
-                      <CardTitle className="text-xl mb-1 truncate">{quiz.title}</CardTitle>
-                      {quiz.description && (
-                        <CardDescription className="line-clamp-2">{quiz.description}</CardDescription>
-                      )}
-                    </div>
-                    {isTeacher ? (
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 text-xs"
-                          render={
-                            <Link to={`/my-quizzes/${quiz._id}/scores`}>
-                              <BarChart size={14} className="mr-1.5" /> Analytics
-                            </Link>
-                          }
-                        />
-                        <Button
-                          size="sm"
-                          className="h-8 text-xs"
-                          render={
-                            <Link to={`/my-quizzes/${quiz._id}/edit`}>
-                              <Edit size={14} className="mr-1.5" /> Edit
-                            </Link>
-                          }
-                        />
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-8 w-8 p-0 text-destructive hover:bg-destructive/10"
-                          onClick={() => {
-                            if (window.confirm("Permanently delete this quiz?")) {
-                              deleteQuiz({ quizId: quiz._id });
-                              toast.success("Quiz deleted.");
-                            }
-                          }}
-                        >
-                          <Trash size={14} />
-                        </Button>
-                      </div>
-                    ) : (
-                      <Button
-                        size="sm"
-                        className="w-full sm:w-auto"
-                        onClick={() => window.open(`/quiz/${quiz.accessCode}`, "_blank")}
-                      >
-                        <Play size={16} className="mr-2" /> Take Quiz
-                      </Button>
-                    )}
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-xs sm:text-sm text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 mt-1">
-                      {quiz.timeLimitSeconds && (
-                        <span className="flex items-center gap-1.5">
-                          Time: {Math.round(quiz.timeLimitSeconds / 60)} mins
-                        </span>
-                      )}
-                      <span className="flex items-center gap-1.5">
-                        Attempts: {quiz.allowUnlimitedAttempts ? "Unlimited" : `${quiz.maxAttempts || 1} Remaining`}
-                      </span>
-                    </div>
-                  </CardContent>
-                </Card>
-              ))
-            )}
-          </div>
+          <ClassStream
+            classId={classId as Id<"classes">}
+            isTeacher={isTeacher}
+            studentsCanComment={studentsCanComment}
+            onEditPost={(post) => setComposer({ open: true, editPost: post })}
+          />
+        </TabsContent>
+
+        <TabsContent value="boards">
+          <ClassBoards classId={classId as Id<"classes">} isTeacher={isTeacher} />
         </TabsContent>
 
         <TabsContent value="members">
@@ -230,6 +223,27 @@ export default function ClassDetail() {
           )}
         </TabsContent>
       </Tabs>
+
+      <CreatePostDialog
+        classId={classId as Id<"classes">}
+        open={composer.open}
+        onOpenChange={(open) => setComposer({ open, editPost: open ? composer.editPost : null })}
+        isTeacher={isTeacher}
+        editPost={composer.editPost}
+      />
+      <CreatePollDialog
+        classId={classId as Id<"classes">}
+        open={pollOpen}
+        onOpenChange={setPollOpen}
+      />
+      <StreamSettingsDialog
+        classId={classId as Id<"classes">}
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        studentsCanPost={studentsCanPost}
+        studentsCanComment={studentsCanComment}
+        inviteCode={data.inviteCode}
+      />
     </div>
   );
 }

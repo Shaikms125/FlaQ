@@ -1,4 +1,5 @@
 import { createBrowserRouter, RouterProvider } from "react-router"
+import { lazy, Suspense } from "react"
 import RootLayout from "@/layouts/RootLayout"
 import SignInPage from "@/pages/SignIn"
 import SignUpPage from "@/pages/SignUp"
@@ -12,6 +13,11 @@ import PublicQuizTaker from "./pages/PublicQuizTaker"
 import GenerateQuiz from "./pages/GenerateQuiz"
 import ClassesDashboard from "./pages/ClassesDashboard"
 import ClassDetail from "./pages/ClassDetail"
+import WhiteboardPage from "./pages/WhiteboardPage"
+
+const WhiteboardDev = import.meta.env.DEV
+  ? lazy(() => import("./pages/WhiteboardDev"))
+  : null
 
 const router = createBrowserRouter([
   {
@@ -31,9 +37,26 @@ const router = createBrowserRouter([
         path: "quiz/:accessCode",
         element: <PublicQuizTaker />,
       },
+      ...(WhiteboardDev
+        ? [
+            {
+              path: "dev/whiteboard",
+              element: (
+                <Suspense fallback={null}>
+                  <WhiteboardDev />
+                </Suspense>
+              ),
+            },
+          ]
+        : []),
       {
         element: <ProtectedLayout />,
         children: [
+          // Fullscreen collaborative whiteboard — outside the app shell
+          {
+            path: "classes/:classId/board/:boardId",
+            element: <WhiteboardPage />,
+          },
           {
             path: "/",
             element: <MainLayout />,

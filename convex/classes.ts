@@ -1,5 +1,6 @@
 import { mutation, query } from "./_generated/server";
 import { v } from "convex/values";
+import { requireMembership, requireUser } from "./lib/auth";
 
 // ─── CREATE CLASS ───────────────────────────────────────────────
 
@@ -248,5 +249,30 @@ export const getClassDetails = query({
       roster,
       quizzes: sortedQuizzes,
     };
+  },
+});
+
+// ─── UPDATE CLASS STREAM SETTINGS ────────────────────────────────
+
+export const updateClassSettings = mutation({
+  args: {
+    classId: v.id("classes"),
+    studentsCanPost: v.optional(v.boolean()),
+    studentsCanComment: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    const user = await requireUser(ctx);
+    const role = await requireMembership(ctx, args.classId, user._id);
+    if (role !== "teacher") {
+      throw new Error("Only teachers can change class settings");
+    }
+
+    const { classId, ...updates } = args;
+    const cleanUpdates = Object.fromEntries(
+      Object.entries(updates).filter(([, value]) => value !== undefined)
+    );
+    if (Object.keys(cleanUpdates).length > 0) {
+      await ctx.db.patch(classId, cleanUpdates);
+    }
   },
 });

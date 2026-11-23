@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Bot, Check, ChevronDown, Clock, Hand, ListOrdered, Sparkles } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Clock, Hand, ListOrdered, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {

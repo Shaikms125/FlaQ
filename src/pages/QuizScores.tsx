@@ -1,9 +1,8 @@
-import { useParams, useNavigate } from "react-router";
+import { useParams } from "react-router";
 import { useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -13,11 +12,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { IconArrowLeft, IconUsers } from "@tabler/icons-react";
+import { IconUsers } from "@tabler/icons-react";
 
 export default function QuizScores() {
   const { quizId } = useParams<{ quizId: string }>();
-  const navigate = useNavigate();
 
   const quizData = useQuery(
     api.quiz.getQuizWithQuestions,
