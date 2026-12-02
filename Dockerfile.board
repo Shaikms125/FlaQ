@@ -1,0 +1,22 @@
+# Self-hosted whiteboard realtime server (Yjs / Hocuspocus).
+# Build:  docker build -f Dockerfile.board -t quiz-ai-board .
+# Run:    docker run -p 1234:1234 \
+#           -e CONVEX_SITE_URL=https://<deployment>.convex.site \
+#           -e BOARD_SYNC_SECRET=<same secret as the Convex deployment> \
+#           quiz-ai-board
+FROM node:24-alpine
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=1234
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY server ./server
+
+EXPOSE 1234
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD wget -qO- "http://127.0.0.1:${PORT}/health" || exit 1
+
+CMD ["node", "--import", "tsx", "server/index.ts"]

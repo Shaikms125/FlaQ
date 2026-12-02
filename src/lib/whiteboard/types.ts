@@ -79,12 +79,6 @@ export interface PresencePayload {
   laser?: Point | null;
 }
 
-export type HistoryOp =
-  | { kind: "add"; clientIds: string[]; snapshot: ElementInput[] }
-  | { kind: "delete"; clientIds: string[]; snapshot: ElementInput[] }
-  | { kind: "move"; clientIds: string[]; dx: number; dy: number }
-  | { kind: "text"; clientId: string; before: string; after: string; snapshot: ElementInput };
-
 export interface CanvasApi {
   zoomBy: (factor: number) => void;
   resetZoom: () => void;
@@ -114,23 +108,4 @@ export const MAX_ZOOM = 8;
 
 export function newClientId(): string {
   return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-export function toElementInput(el: BoardElement): ElementInput {
-  return {
-    clientId: el.clientId,
-    type: el.type,
-    color: el.color,
-    strokeWidth: el.strokeWidth,
-    opacity: el.opacity,
-    ...(el.points !== undefined ? { points: el.points } : {}),
-    ...(el.x !== undefined ? { x: el.x } : {}),
-    ...(el.y !== undefined ? { y: el.y } : {}),
-    ...(el.w !== undefined ? { w: el.w } : {}),
-    ...(el.h !== undefined ? { h: el.h } : {}),
-    ...(el.x2 !== undefined ? { x2: el.x2 } : {}),
-    ...(el.y2 !== undefined ? { y2: el.y2 } : {}),
-    ...(el.text !== undefined ? { text: el.text } : {}),
-    ...(el.fontSize !== undefined ? { fontSize: el.fontSize } : {}),
-  };
 }

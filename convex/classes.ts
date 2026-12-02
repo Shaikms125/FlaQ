@@ -1,5 +1,6 @@
 import { mutation, query } from "./_generated/server";
 import { v } from "convex/values";
+import { internal } from "./_generated/api";
 import { requireMembership, requireUser } from "./lib/auth";
 
 // ─── CREATE CLASS ───────────────────────────────────────────────
@@ -126,6 +127,19 @@ export const leaveClass = mutation({
     }
 
     await ctx.db.delete(membership._id);
+
+    // Their open whiteboard sockets authenticate against a ticket minted while
+    // they were still a member, so close them explicitly.
+    const boards = await ctx.db
+      .query("whiteboards")
+      .withIndex("byClassId", (q) => q.eq("classId", args.classId))
+      .collect();
+    for (const board of boards) {
+      await ctx.scheduler.runAfter(0, internal.boardSync.kickUser, {
+        boardId: board._id,
+        userId: user._id,
+      });
+    }
   },
 });
 

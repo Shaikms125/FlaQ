@@ -1,10 +1,16 @@
 import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { loadHttp, presenceHttp, saveHttp } from "./boardSync";
 import type { WebhookEvent } from "@clerk/backend";
 import { Webhook } from "svix";
 
 const http = httpRouter();
+
+// Self-hosted Hocuspocus <-> Convex snapshot bridge (shared-secret authenticated).
+http.route({ path: "/board-sync/load", method: "POST", handler: loadHttp });
+http.route({ path: "/board-sync/save", method: "POST", handler: saveHttp });
+http.route({ path: "/board-sync/presence", method: "POST", handler: presenceHttp });
 
 http.route({
   path: "/clerk-users-webhook",

@@ -1,5 +1,5 @@
 import type { Background, Camera, ElementInput, LiveStroke } from "./types";
-import { elementPath, liveStrokePath, wrapText } from "./geometry";
+import { elementPath, fontOf, liveStrokePath, wrapText } from "./geometry";
 
 export const PAPER_LIGHT = "#faf9f6";
 export const PAPER_DARK = "#191a1f";
@@ -55,7 +55,7 @@ export function drawElement(
   if (el.type === "text") {
     const fontSize = el.fontSize ?? 24;
     ctx.fillStyle = color;
-    ctx.font = `${fontSize}px 'Roboto Variable', ui-sans-serif, sans-serif`;
+    ctx.font = fontOf(fontSize);
     ctx.textBaseline = "top";
     const lines = (el.text ?? "").split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -82,7 +82,7 @@ export function drawElement(
     ctx.fillRect(el.x!, el.y! + h - 5, w, 5);
     const fontSize = el.fontSize ?? 16;
     ctx.fillStyle = "#33322e";
-    ctx.font = `${fontSize}px 'Roboto Variable', ui-sans-serif, sans-serif`;
+    ctx.font = fontOf(fontSize);
     ctx.textBaseline = "top";
     const pad = 14;
     const lines = wrapTextCached(el, ctx, el.text ?? "", w - pad * 2);
@@ -251,28 +251,53 @@ export function pruneTrail(trail: TrailPoint[], now: number): TrailPoint[] {
   return trail;
 }
 
+// One baked glow bitmap, scaled per point. Allocating a radial gradient per point
+// per frame produced thousands of short-lived objects/sec and GC stutter on WebKit.
+let laserSprite: HTMLCanvasElement | null = null;
+const SPRITE_HALF = 32;
+
+function getLaserSprite(): HTMLCanvasElement | null {
+  if (laserSprite) return laserSprite;
+  const c = document.createElement("canvas");
+  c.width = SPRITE_HALF * 2;
+  c.height = SPRITE_HALF * 2;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  const glow = ctx.createRadialGradient(SPRITE_HALF, SPRITE_HALF, 0, SPRITE_HALF, SPRITE_HALF, SPRITE_HALF);
+  glow.addColorStop(0, "rgba(224,49,49,0.5)");
+  glow.addColorStop(1, "rgba(224,49,49,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, SPRITE_HALF * 2, SPRITE_HALF * 2);
+  ctx.fillStyle = "rgba(255,80,80,1)";
+  ctx.beginPath();
+  ctx.arc(SPRITE_HALF, SPRITE_HALF, SPRITE_HALF * (0.55 / 3), 0, Math.PI * 2);
+  ctx.fill();
+  laserSprite = c;
+  return c;
+}
+
 export function drawLaserTrail(
   ctx: CanvasRenderingContext2D,
   trail: TrailPoint[],
   now: number,
   toScreen: (x: number, y: number) => { x: number; y: number }
 ): void {
+  const sprite = getLaserSprite();
   for (const p of trail) {
     const age = (now - p.t) / LASER_LIFE_MS;
     if (age >= 1) continue;
     const alpha = 1 - age;
     const { x, y } = toScreen(p.x, p.y);
-    const r = 5 + (1 - age) * 3;
-    const glow = ctx.createRadialGradient(x, y, 0, x, y, r * 3);
-    glow.addColorStop(0, `rgba(224,49,49,${0.5 * alpha})`);
-    glow.addColorStop(1, "rgba(224,49,49,0)");
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(x, y, r * 3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = `rgba(255,80,80,${alpha})`;
-    ctx.beginPath();
-    ctx.arc(x, y, r * 0.55, 0, Math.PI * 2);
-    ctx.fill();
+    const r = (5 + (1 - age) * 3) * 3;
+    if (sprite) {
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(sprite, x - r, y - r, r * 2, r * 2);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = `rgba(255,80,80,${alpha})`;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 0.18, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }

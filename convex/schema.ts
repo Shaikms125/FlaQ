@@ -115,12 +115,20 @@ export default defineSchema({
     ),
     createdAt: v.number(),
     updatedAt: v.number(),
+    // Yjs document state. Inline while small; spilled to File Storage above 512 KB
+    // so a board can never approach the 1 MiB doc / 16 MiB transaction read limits.
+    yjsSnapshot: v.optional(v.bytes()),
+    yjsStorageId: v.optional(v.id("_storage")),
+    yjsVersion: v.optional(v.number()),
+    yjsUpdatedAt: v.optional(v.number()),
+    // Connection count reported by the realtime server on join/leave.
+    liveCount: v.optional(v.number()),
   })
     .index("byClassId", ["classId"]),
 
   // ─── BOARD ELEMENTS ───────────────────────────────────────────
-  // One table for all shape types; per-type fields are optional and
-  // validated in mutations. clientId dedupes optimistic client inserts.
+  // Legacy row store, kept only so pre-Yjs boards can be seeded into a Y.Doc on
+  // first load (see boardSync.loadState). Live boards write Yjs snapshots instead.
   board_elements: defineTable({
     boardId: v.id("whiteboards"),
     clientId: v.string(),
@@ -150,31 +158,6 @@ export default defineSchema({
   })
     .index("byBoardId", ["boardId"])
     .index("byBoardAndClient", ["boardId", "clientId"]),
-
-  // ─── BOARD PRESENCE ───────────────────────────────────────────
-  // Ephemeral rows: cursors, cameras, in-flight strokes, laser pointer.
-  // Clients throttle writes (~100ms); stale rows filtered by lastSeen.
-  board_presence: defineTable({
-    boardId: v.id("whiteboards"),
-    userId: v.id("users"),
-    name: v.string(),
-    imageUrl: v.optional(v.string()),
-    color: v.string(),
-    role: v.union(v.literal("teacher"), v.literal("student")),
-    tool: v.string(),
-    cursor: v.optional(v.union(v.null(), v.object({ x: v.number(), y: v.number() }))),
-    camera: v.optional(v.union(v.null(), v.object({ x: v.number(), y: v.number(), zoom: v.number() }))),
-    liveStroke: v.optional(v.union(v.null(), v.object({
-      points: v.array(v.number()),
-      color: v.string(),
-      strokeWidth: v.number(),
-      opacity: v.number(),
-    }))),
-    laser: v.optional(v.union(v.null(), v.object({ x: v.number(), y: v.number() }))),
-    lastSeen: v.number(),
-  })
-    .index("byBoardId", ["boardId"])
-    .index("byBoardAndUser", ["boardId", "userId"]),
 
   // ─── QUIZ ATTEMPTS ────────────────────────────────────────────
   // Answers embedded — no separate attempt_answers table

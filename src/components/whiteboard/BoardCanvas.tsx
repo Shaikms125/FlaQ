@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import type {
   Background, BoardElement, BoardUser, CanvasApi, ElementInput,
-  HistoryOp, Point, PresencePayload, PresenceUser, Tool,
+  LiveStroke, Point, PresencePayload, PresenceUser, Tool,
 } from "@/lib/whiteboard/types";
 import {
-  MAX_ZOOM, MIN_ZOOM, STICKY_SIZE, newClientId, toElementInput,
+  MAX_ZOOM, MIN_ZOOM, STICKY_SIZE, newClientId,
 } from "@/lib/whiteboard/types";
 import {
-  anchorOf, boundsOverlap, capPoints, elementBounds, hitTest,
-  quantizeElement, round2, round2Points, simplifyPoints, unionBounds,
+  SpatialIndex, anchorOf, capPoints, hitTest,
+  quantizeElement, round2, round2Points, simplifyPoints,
 } from "@/lib/whiteboard/geometry";
-import {
-  PAPER_LIGHT, drawBackground, drawElement, drawLaserTrail,
-  drawLiveStroke, drawRemoteCursor, isDarkTheme, pruneTrail, resolveColor,
-} from "@/lib/whiteboard/render";
+import { pruneTrail } from "@/lib/whiteboard/render";
 import type { TrailPoint } from "@/lib/whiteboard/render";
+import {
+  editorPlacement, exportBoardPng, paintContent, paintOverlay, type Scene,
+} from "@/lib/whiteboard/scene";
+import TextEditorOverlay from "./TextEditorOverlay";
+import { useBoardCamera } from "@/hooks/useBoardCamera";
 import { useWhiteboardStore } from "@/hooks/useWhiteboardStore";
 
 interface BoardCanvasProps {
@@ -28,7 +30,6 @@ interface BoardCanvasProps {
   onDelete: (ids: string[]) => void;
   onEditText: (id: string, text: string) => void;
   onPresence: (p: PresencePayload) => void;
-  onHistory: (op: HistoryOp) => void;
   onUndo: () => void;
   onRedo: () => void;
   apiRef: React.MutableRefObject<CanvasApi | null>;
@@ -70,6 +71,7 @@ const DRAW_TOOLS: Tool[] = [
 
 export default function BoardCanvas(props: BoardCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const contentCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const editorDivRef = useRef<HTMLDivElement>(null);
   const editorTaRef = useRef<HTMLTextAreaElement>(null);
@@ -78,15 +80,21 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   propsRef.current = props;
 
   const camRef = useRef<Camera>({ x: 0, y: 0, zoom: 1 });
-  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
-  const dirtyRef = useRef(true);
+  const sizeRef = useRef({ w: 0, h: 0, dpr: 1, left: 0, top: 0 });
+  // Content layer holds committed ink; overlay holds everything transient. Drawing a
+  // stroke then only repaints the overlay instead of every visible element.
+  const contentDirtyRef = useRef(true);
+  const overlayDirtyRef = useRef(true);
+  const scheduleFrameRef = useRef<() => void>(() => {});
   const elementsRef = useRef<BoardElement[]>(props.elements);
   const presencesRef = useRef<PresenceUser[]>(props.presences);
+  const spatialRef = useRef(new SpatialIndex(256));
   const hiddenRef = useRef(new Set<string>());
   const overridesRef = useRef(
     new Map<string, { dx: number; dy: number; expectX: number; expectY: number; at: number }>()
   );
   const pendingRef = useRef<ElementInput | null>(null);
+  const drawSourceRef = useRef<{ points: number[]; base: ElementInput } | null>(null);
   const gestureRef = useRef<Gesture | null>(null);
   const pointersRef = useRef(new Map<number, Point>());
   const spaceRef = useRef(false);
@@ -109,33 +117,74 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   const tool = useWhiteboardStore((s) => s.tool);
   const [panning, setPanning] = useState(false);
 
-  const markDirty = () => { dirtyRef.current = true; };
+  const markDirty = () => {
+    contentDirtyRef.current = true;
+    overlayDirtyRef.current = true;
+    scheduleFrameRef.current();
+  };
+
+  const markOverlay = () => {
+    overlayDirtyRef.current = true;
+    scheduleFrameRef.current();
+  };
 
   const toWorld = (clientX: number, clientY: number): Point => {
-    const rect = canvasRef.current!.getBoundingClientRect();
+    const { left, top } = sizeRef.current;
     const cam = camRef.current;
     return {
-      x: (clientX - rect.left - cam.x) / cam.zoom,
-      y: (clientY - rect.top - cam.y) / cam.zoom,
+      x: (clientX - left - cam.x) / cam.zoom,
+      y: (clientY - top - cam.y) / cam.zoom,
     };
   };
 
-  const toScreen = (x: number, y: number): Point => {
-    const cam = camRef.current;
-    return { x: x * cam.zoom + cam.x, y: y * cam.zoom + cam.y };
+  // The cached rect goes stale whenever the page moves under the board (scroll,
+  // sidebar collapse, mobile URL bar). Re-read it at the start of every gesture.
+  const refreshOrigin = () => {
+    const container = containerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    sizeRef.current.left = rect.left;
+    sizeRef.current.top = rect.top;
+  };
+
+  const pushLaserPoint = (world: Point) => {
+    const trail = localTrailRef.current;
+    trail.push({ x: world.x, y: world.y, t: performance.now() });
+    if (trail.length > 60) trail.shift();
   };
 
   // ── presence throttling ──────────────────────────────────────
+  // The wire stroke is built here, at send time (~8-11 Hz), not per pointer event:
+  // re-running RDP over the whole stroke on every move made drawing O(n^2).
+  const buildLiveStroke = (): LiveStroke | null => {
+    const src = drawSourceRef.current;
+    if (!src) return null;
+    let wire = simplifyPoints(src.points, 2 / camRef.current.zoom);
+    if (wire.length > 2000) wire = simplifyPoints(src.points, 6 / camRef.current.zoom);
+    return {
+      points: round2Points(capPoints(wire, 2000)),
+      color: src.base.color,
+      strokeWidth: src.base.strokeWidth,
+      opacity: src.base.opacity,
+    };
+  };
+
+  const sendPresence = (extra?: PresencePayload) => {
+    const payload: PresencePayload = { ...presencePendingRef.current, ...extra };
+    presencePendingRef.current = {};
+    if (!("liveStroke" in payload)) {
+      const live = buildLiveStroke();
+      if (live) payload.liveStroke = live;
+    }
+    if (Object.keys(payload).length > 0) propsRef.current.onPresence(payload);
+  };
+
   const flushPresence = (extra?: PresencePayload) => {
     if (presenceTimerRef.current) {
       clearTimeout(presenceTimerRef.current);
       presenceTimerRef.current = null;
     }
-    const payload = { ...presencePendingRef.current, ...extra };
-    presencePendingRef.current = {};
-    if (Object.keys(payload).length > 0) {
-      propsRef.current.onPresence(payload);
-    }
+    sendPresence(extra);
   };
 
   const schedulePresence = (partial: PresencePayload) => {
@@ -143,18 +192,14 @@ export default function BoardCanvas(props: BoardCanvasProps) {
     const pending = presencePendingRef.current;
     // Only the teacher's cursor/camera need to feel live for everyone.
     // Students: fast while drawing/lasing, 1 Hz for idle cursor moves.
-    const active = pending.liveStroke != null || pending.laser != null;
+    const active = drawSourceRef.current != null || pending.laser != null;
     const delay = propsRef.current.me.role === "teacher" ? 90 : active ? 120 : 1000;
     if (presenceTimerRef.current && delay >= presenceDelayRef.current) return;
     if (presenceTimerRef.current) clearTimeout(presenceTimerRef.current);
     presenceDelayRef.current = delay;
     presenceTimerRef.current = setTimeout(() => {
       presenceTimerRef.current = null;
-      const payload = presencePendingRef.current;
-      presencePendingRef.current = {};
-      if (Object.keys(payload).length > 0) {
-        propsRef.current.onPresence(payload);
-      }
+      sendPresence();
     }, delay);
   };
 
@@ -166,92 +211,30 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   };
 
   // ── camera helpers ───────────────────────────────────────────
-  const applyZoom = (nz: number, px: number, py: number) => {
-    const cam = camRef.current;
-    const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nz));
-    cam.x = px - (px - cam.x) * (zoom / cam.zoom);
-    cam.y = py - (py - cam.y) * (zoom / cam.zoom);
-    cam.zoom = zoom;
-    useWhiteboardStore.getState().setZoom(zoom);
-    useWhiteboardStore.getState().setFollow(false);
-    scheduleCamera();
-    markDirty();
-  };
+  const { applyZoom, zoomBy, resetZoom, fitContent } = useBoardCamera({
+    camRef, sizeRef, elementsRef, hiddenRef, markDirty, scheduleCamera,
+  });
 
-  const zoomBy = (factor: number) => {
-    const { w, h } = sizeRef.current;
-    applyZoom(camRef.current.zoom * factor, w / 2, h / 2);
-  };
-
-  const resetZoom = () => {
-    const { w, h } = sizeRef.current;
-    applyZoom(1, w / 2, h / 2);
-  };
-
-  const fitContent = () => {
-    const els = elementsRef.current.filter((e) => !hiddenRef.current.has(e._id));
-    const bounds = unionBounds(els.map((e) => elementBounds(e)));
-    const { w, h } = sizeRef.current;
-    if (!bounds || w === 0) {
-      camRef.current = { x: w / 2, y: h / 2, zoom: 1 };
-    } else {
-      const bw = Math.max(50, bounds.maxX - bounds.minX);
-      const bh = Math.max(50, bounds.maxY - bounds.minY);
-      const zoom = Math.max(MIN_ZOOM, Math.min(2, Math.min(w / bw, h / bh) * 0.85));
-      camRef.current = {
-        x: w / 2 - ((bounds.minX + bounds.maxX) / 2) * zoom,
-        y: h / 2 - ((bounds.minY + bounds.maxY) / 2) * zoom,
-        zoom,
-      };
-    }
-    useWhiteboardStore.getState().setZoom(camRef.current.zoom);
-    scheduleCamera();
-    markDirty();
-  };
-
-  const exportPNG = async (title: string): Promise<boolean> => {
-    const els = elementsRef.current.filter((e) => !hiddenRef.current.has(e._id));
-    const bounds = unionBounds(els.map((e) => elementBounds(e)));
-    if (!bounds) return false;
-    const pad = 60;
-    const bw = bounds.maxX - bounds.minX + pad * 2;
-    const bh = bounds.maxY - bounds.minY + pad * 2;
-    const scale = Math.min(2, 4096 / Math.max(bw, bh));
-    const off = document.createElement("canvas");
-    off.width = Math.ceil(bw * scale);
-    off.height = Math.ceil(bh * scale);
-    const ctx = off.getContext("2d");
-    if (!ctx) return false;
-    ctx.fillStyle = PAPER_LIGHT;
-    ctx.fillRect(0, 0, off.width, off.height);
-    ctx.scale(scale, scale);
-    ctx.translate(-bounds.minX + pad, -bounds.minY + pad);
-    for (const el of els) drawElement(ctx, el, false);
-    const blob = await new Promise<Blob | null>((res) => off.toBlob(res, "image/png"));
-    if (!blob) return false;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${title.replace(/[^\w\- ]+/g, "").trim() || "whiteboard"}.png`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    return true;
-  };
+  const exportPNG = (title: string): Promise<boolean> =>
+    exportBoardPng(
+      elementsRef.current.filter((e) => !hiddenRef.current.has(e._id)),
+      title
+    );
 
   // ── element helpers ──────────────────────────────────────────
-  const commitElements = (els: ElementInput[]): ElementInput[] => {
-    const out = els.map(quantizeElement);
-    propsRef.current.onCommit(out);
-    return out;
+  const commitElements = (els: ElementInput[]) => {
+    propsRef.current.onCommit(els.map(quantizeElement));
   };
 
   const finishDraw = (points: number[], base: ElementInput) => {
     pendingRef.current = null;
-    flushPresence({ liveStroke: null });
+    drawSourceRef.current = null;
     let pts = round2Points(capPoints(simplifyPoints(points, 0.75 / camRef.current.zoom), 1024));
     if (pts.length === 2) pts = [pts[0], pts[1], round2(pts[0] + 0.01), round2(pts[1] + 0.01)];
-    const [input] = commitElements([{ ...base, points: pts }]);
-    propsRef.current.onHistory({ kind: "add", clientIds: [input.clientId], snapshot: [input] });
+    commitElements([{ ...base, points: pts }]);
+    // Commit before clearing the live preview: clearing first made the stroke vanish
+    // for remote viewers until the durable element arrived.
+    flushPresence({ liveStroke: null });
     markDirty();
   };
 
@@ -261,9 +244,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
 
   const topElementAt = (p: Point, types?: string[]): BoardElement | null => {
     const tol = 6 / camRef.current.zoom;
-    const els = elementsRef.current;
-    for (let i = els.length - 1; i >= 0; i--) {
-      const el = els[i];
+    for (const el of spatialRef.current.query(p.x, p.y, tol)) {
       if (hiddenRef.current.has(el._id)) continue;
       if (types && !types.includes(el.type)) continue;
       const ov = overridesRef.current.get(el._id);
@@ -280,7 +261,6 @@ export default function BoardCanvas(props: BoardCanvasProps) {
     if (!el || !canModify(el)) return;
     hiddenRef.current.add(el._id);
     propsRef.current.onDelete([el._id]);
-    propsRef.current.onHistory({ kind: "delete", clientIds: [el.clientId], snapshot: [toElementInput(el)] });
     setSelectedId(null);
     markDirty();
   };
@@ -313,8 +293,8 @@ export default function BoardCanvas(props: BoardCanvasProps) {
           fontSize: ed.fontSize, color: ed.color,
           strokeWidth: 1, opacity: 1,
         };
-        const [saved] = commitElements([input]);
-        p.onHistory({ kind: "add", clientIds: [saved.clientId], snapshot: [saved] });
+        commitElements([input]);
+        store.setTool("select");
       }
     } else if (ed.mode === "new-sticky") {
       if (value.trim()) {
@@ -325,8 +305,9 @@ export default function BoardCanvas(props: BoardCanvasProps) {
           text: value, fontSize: 16, color: store.stickyColor,
           strokeWidth: 1, opacity: 1,
         };
-        const [saved] = commitElements([input]);
-        p.onHistory({ kind: "add", clientIds: [saved.clientId], snapshot: [saved] });
+        commitElements([input]);
+        // Returning to select stops "click away to finish" from spawning another sticky.
+        store.setTool("select");
       }
     } else if (ed.mode === "edit" && ed.id) {
       const el = elementsRef.current.find((e) => e._id === ed.id);
@@ -334,10 +315,8 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         if (el.type === "text" && !value.trim()) {
           hiddenRef.current.add(el._id);
           p.onDelete([el._id]);
-          p.onHistory({ kind: "delete", clientIds: [el.clientId], snapshot: [toElementInput(el)] });
         } else {
           p.onEditText(el._id, value);
-          p.onHistory({ kind: "text", clientId: el.clientId, before: ed.before ?? "", after: value, snapshot: toElementInput(el) });
         }
       }
     }
@@ -347,7 +326,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   // ── pointer handlers ─────────────────────────────────────────
   const eraseAt = (p: Point, erased: Set<string>) => {
     const tol = 8 / camRef.current.zoom;
-    for (const el of elementsRef.current) {
+    for (const el of spatialRef.current.query(p.x, p.y, tol)) {
       if (hiddenRef.current.has(el._id) || erased.has(el._id)) continue;
       if (!canModify(el)) continue;
       if (hitTest(el, p.x, p.y, tol)) {
@@ -360,6 +339,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 2) return;
+    refreshOrigin();
     const canvas = canvasRef.current!;
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -379,6 +359,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         finishDraw(prev.points, prev.base);
       } else {
         pendingRef.current = null;
+        drawSourceRef.current = null;
         flushPresence({ liveStroke: null });
       }
       gestureRef.current = {
@@ -419,7 +400,8 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         };
         gestureRef.current = { mode: "draw", base, points: [world.x, world.y] };
         pendingRef.current = { ...base, points: [world.x, world.y] };
-        markDirty();
+        drawSourceRef.current = { points: gestureRef.current.points, base };
+        markOverlay();
         break;
       }
       case "line":
@@ -480,7 +462,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
       }
       case "laser":
         gestureRef.current = { mode: "laser" };
-        localTrailRef.current.push({ x: world.x, y: world.y, t: performance.now() });
+        pushLaserPoint(world);
         schedulePresence({ laser: world });
         markDirty();
         break;
@@ -488,7 +470,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = canvasRef.current!.getBoundingClientRect();
+    const rect = sizeRef.current;
     lastScreenRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
     if (pointersRef.current.has(e.pointerId)) {
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -496,7 +478,14 @@ export default function BoardCanvas(props: BoardCanvasProps) {
     const world = toWorld(e.clientX, e.clientY);
     const g = gestureRef.current;
     schedulePresence({ cursor: world });
-    if (useWhiteboardStore.getState().tool === "eraser") markDirty();
+    const hoverTool = useWhiteboardStore.getState().tool;
+    if (hoverTool === "eraser") markOverlay();
+    // The laser is a pointer, not a stroke: it tracks hover, not just drag.
+    if (hoverTool === "laser" && !g) {
+      pushLaserPoint(world);
+      schedulePresence({ laser: world });
+      markOverlay();
+    }
 
     if (!g) return;
 
@@ -536,17 +525,9 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         if (Math.hypot(world.x - lastX, world.y - lastY) >= minDist) {
           pts.push(world.x, world.y);
           pendingRef.current = { ...g.base, points: pts };
-          let wire = simplifyPoints(pts, 2 / camRef.current.zoom);
-          if (wire.length > 2000) wire = simplifyPoints(pts, 6 / camRef.current.zoom);
-          schedulePresence({
-            liveStroke: {
-              points: round2Points(capPoints(wire, 2000)),
-              color: g.base.color,
-              strokeWidth: g.base.strokeWidth,
-              opacity: g.base.opacity,
-            },
-          });
-          markDirty();
+          drawSourceRef.current = { points: pts, base: g.base };
+          schedulePresence({});
+          markOverlay();
         }
         break;
       }
@@ -580,7 +561,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
             h: Math.max(0.01, Math.abs(dy)),
           };
         }
-        markDirty();
+        markOverlay();
         break;
       }
       case "move": {
@@ -599,12 +580,40 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         eraseAt(world, g.erased);
         break;
       case "laser":
-        localTrailRef.current.push({ x: world.x, y: world.y, t: performance.now() });
-        if (localTrailRef.current.length > 60) localTrailRef.current.shift();
+        pushLaserPoint(world);
         schedulePresence({ laser: world });
-        markDirty();
+        markOverlay();
         break;
     }
+  };
+
+  /**
+   * OS palm rejection / system gestures fire pointercancel constantly on tablets.
+   * Cancel must DISCARD the gesture: routing it to pointer-up committed half-drawn
+   * strokes and fired eraser batch deletes the user never finished.
+   */
+  const onPointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    const g = gestureRef.current;
+    gestureRef.current = null;
+    setPanning(false);
+    pendingRef.current = null;
+    drawSourceRef.current = null;
+    if (g?.mode === "erase") {
+      // Nothing was deleted yet, so reveal everything the drag had hidden.
+      for (const id of g.erased) hiddenRef.current.delete(id);
+    }
+    if (g?.mode === "move") overridesRef.current.delete(g.id);
+    flushPresence({ liveStroke: null, laser: null });
+    markDirty();
+  };
+
+  const onPointerLeave = () => {
+    if (gestureRef.current) return;
+    lastScreenRef.current = null;
+    localTrailRef.current.length = 0;
+    flushPresence({ cursor: null, laser: null });
+    markOverlay();
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -634,8 +643,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
             ? Math.hypot(el.x2! - el.x!, el.y2! - el.y!) > 3 / camRef.current.zoom
             : el.w! > 3 / camRef.current.zoom || el.h! > 3 / camRef.current.zoom;
         if (big) {
-          const [saved] = commitElements([el]);
-          p.onHistory({ kind: "add", clientIds: [saved.clientId], snapshot: [saved] });
+          commitElements([el]);
         }
         markDirty();
         break;
@@ -645,10 +653,6 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         if (g.moved && ov) {
           ov.at = performance.now();
           p.onMove([g.id], ov.dx, ov.dy);
-          const movedEl = elementsRef.current.find((el) => el._id === g.id);
-          if (movedEl) {
-            p.onHistory({ kind: "move", clientIds: [movedEl.clientId], dx: ov.dx, dy: ov.dy });
-          }
         } else {
           overridesRef.current.delete(g.id);
         }
@@ -657,15 +661,12 @@ export default function BoardCanvas(props: BoardCanvasProps) {
       }
       case "erase": {
         const ids = [...g.erased];
-        if (ids.length > 0) {
-          const els = elementsRef.current.filter((el) => g.erased.has(el._id));
-          p.onDelete(ids);
-          p.onHistory({ kind: "delete", clientIds: els.map((el) => el.clientId), snapshot: els.map(toElementInput) });
-        }
+        if (ids.length > 0) p.onDelete(ids);
         break;
       }
       case "laser":
-        flushPresence({ laser: null });
+        // Still hovering with the laser tool, so keep the dot broadcast.
+        flushPresence({ laser: world });
         break;
       case "click": {
         const store = useWhiteboardStore.getState();
@@ -703,22 +704,23 @@ export default function BoardCanvas(props: BoardCanvasProps) {
   // ── effects ──────────────────────────────────────────────────
   useEffect(() => {
     elementsRef.current = props.elements;
-    const ids = new Set(props.elements.map((e) => e._id));
-    for (const id of hiddenRef.current) if (!ids.has(id)) hiddenRef.current.delete(id);
+    const byId = new Map(props.elements.map((e) => [e._id, e]));
+    for (const id of hiddenRef.current) if (!byId.has(id)) hiddenRef.current.delete(id);
     const now = performance.now();
     for (const [id, ov] of overridesRef.current) {
-      const el = props.elements.find((e) => e._id === id);
+      const el = byId.get(id);
       if (!el) { overridesRef.current.delete(id); continue; }
       const a = anchorOf(el);
       if (
         (Math.abs(a.x - ov.expectX) < 0.5 && Math.abs(a.y - ov.expectY) < 0.5) ||
-        now - ov.at > 4000
+        now - ov.at > 1200
       ) {
         overridesRef.current.delete(id);
       }
     }
+    spatialRef.current.rebuild(props.elements, hiddenRef.current);
     const sel = useWhiteboardStore.getState().selectedId;
-    if (sel && !ids.has(sel)) useWhiteboardStore.getState().setSelectedId(null);
+    if (sel && !byId.has(sel)) useWhiteboardStore.getState().setSelectedId(null);
     markDirty();
   }, [props.elements]);
 
@@ -747,7 +749,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         }
       }
     }
-    markDirty();
+    markOverlay();
   }, [props.presences]);
 
   useEffect(() => {
@@ -756,18 +758,29 @@ export default function BoardCanvas(props: BoardCanvasProps) {
     }
   }, [props.canDraw]);
 
+  useEffect(() => {
+    if (tool !== "laser") {
+      localTrailRef.current.length = 0;
+      flushPresence({ laser: null });
+    }
+    markOverlay();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool]);
+
   // resize
   useEffect(() => {
     const container = containerRef.current!;
-    const canvas = canvasRef.current!;
     const resize = () => {
       const rect = container.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      sizeRef.current = { w: rect.width, h: rect.height, dpr };
-      canvas.width = Math.max(1, Math.round(rect.width * dpr));
-      canvas.height = Math.max(1, Math.round(rect.height * dpr));
-      canvas.style.width = `${rect.width}px`;
-      canvas.style.height = `${rect.height}px`;
+      sizeRef.current = { w: rect.width, h: rect.height, dpr, left: rect.left, top: rect.top };
+      for (const c of [contentCanvasRef.current, canvasRef.current]) {
+        if (!c) continue;
+        c.width = Math.max(1, Math.round(rect.width * dpr));
+        c.height = Math.max(1, Math.round(rect.height * dpr));
+        c.style.width = `${rect.width}px`;
+        c.style.height = `${rect.height}px`;
+      }
       if (!initializedRef.current && rect.width > 0) {
         initializedRef.current = true;
         if (elementsRef.current.length > 0) {
@@ -780,11 +793,14 @@ export default function BoardCanvas(props: BoardCanvasProps) {
       }
       markDirty();
     };
+    // Cached rect must stay correct if the page scrolls under the board.
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(container);
+    window.addEventListener("scroll", refreshOrigin, true);
     return () => {
       ro.disconnect();
+      window.removeEventListener("scroll", refreshOrigin, true);
       // allow re-init after StrictMode's simulated remount so the store zoom
       // stays in sync with the camera fitted on mount
       initializedRef.current = false;
@@ -797,7 +813,7 @@ export default function BoardCanvas(props: BoardCanvasProps) {
     const canvas = canvasRef.current!;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const rect = canvas.getBoundingClientRect();
+      const rect = sizeRef.current;
       if (e.ctrlKey || e.metaKey) {
         const factor = Math.exp(-e.deltaY * 0.0022);
         applyZoom(camRef.current.zoom * factor, e.clientX - rect.left, e.clientY - rect.top);
@@ -886,9 +902,11 @@ export default function BoardCanvas(props: BoardCanvasProps) {
 
     let raf = 0;
     const frame = (now: number) => {
+      raf = 0;
       const dt = lastFrameRef.current ? Math.min(100, now - lastFrameRef.current) : 16.7;
       lastFrameRef.current = now;
       const store = useWhiteboardStore.getState();
+      let animating = false;
       if (store.follow) {
         const teacher = presencesRef.current.find((p) => p.role === "teacher" && p.camera);
         if (teacher?.camera) {
@@ -899,7 +917,12 @@ export default function BoardCanvas(props: BoardCanvasProps) {
           cam.y += (t.y - cam.y) * alpha;
           cam.zoom += (t.zoom - cam.zoom) * alpha;
           if (Math.abs(t.zoom - cam.zoom) > 0.001) store.setZoom(cam.zoom);
-          dirtyRef.current = true;
+          contentDirtyRef.current = true;
+          overlayDirtyRef.current = true;
+          animating =
+            Math.abs(t.x - cam.x) > 0.1 ||
+            Math.abs(t.y - cam.y) > 0.1 ||
+            Math.abs(t.zoom - cam.zoom) > 0.001;
         }
       }
 
@@ -909,129 +932,79 @@ export default function BoardCanvas(props: BoardCanvasProps) {
         pruneTrail(trail, now);
         if (trail.length > 0) trailsActive = true;
       }
-      if (trailsActive) dirtyRef.current = true;
-
-      if (dirtyRef.current) {
-        dirtyRef.current = false;
-        draw(now);
+      // Laser trails only touch the overlay, so they no longer force a full ink repaint.
+      if (trailsActive) {
+        overlayDirtyRef.current = true;
+        animating = true;
       }
-      raf = requestAnimationFrame(frame);
+
+      if (contentDirtyRef.current) {
+        contentDirtyRef.current = false;
+        drawContent();
+      }
+      if (overlayDirtyRef.current) {
+        overlayDirtyRef.current = false;
+        drawOverlay(now);
+      }
+
+      if (animating || contentDirtyRef.current || overlayDirtyRef.current) {
+        raf = requestAnimationFrame(frame);
+      } else {
+        // Idle: stop the loop entirely. markDirty/markOverlay restart it on demand.
+        lastFrameRef.current = 0;
+      }
     };
 
-    const draw = (now: number) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const { w, h, dpr } = sizeRef.current;
-      if (w === 0 || h === 0) return;
-      const cam = camRef.current;
-      const dark = isDarkTheme();
-      const p = propsRef.current;
+    const requestFrame = () => {
+      if (!raf) raf = requestAnimationFrame(frame);
+    };
+    scheduleFrameRef.current = requestFrame;
+
+    const isStickyEdit = (ed: EditorState) =>
+      elementsRef.current.find((e) => e._id === ed.id)?.type === "sticky";
+
+    const scene = (): Scene => {
       const store = useWhiteboardStore.getState();
-
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawBackground(ctx, cam, w, h, p.background, dark, dpr);
-
-      ctx.save();
-      ctx.translate(cam.x, cam.y);
-      ctx.scale(cam.zoom, cam.zoom);
-      const view = {
-        minX: -cam.x / cam.zoom,
-        minY: -cam.y / cam.zoom,
-        maxX: (w - cam.x) / cam.zoom,
-        maxY: (h - cam.y) / cam.zoom,
+      return {
+        size: sizeRef.current,
+        cam: camRef.current,
+        background: propsRef.current.background,
+        spatial: spatialRef.current,
+        elements: elementsRef.current,
+        hidden: hiddenRef.current,
+        overrides: overridesRef.current,
+        presences: presencesRef.current,
+        pending: pendingRef.current,
+        selectedId: store.selectedId,
+        tool: store.tool,
+        canDraw: propsRef.current.canDraw,
+        lastScreen: lastScreenRef.current,
+        localTrail: localTrailRef.current,
+        remoteTrails: remoteTrailsRef.current,
       };
+    };
 
-      for (const el of elementsRef.current) {
-        if (hiddenRef.current.has(el._id)) continue;
-        const ov = overridesRef.current.get(el._id);
-        const b = elementBounds(el);
-        const shifted = ov
-          ? { minX: b.minX + ov.dx, minY: b.minY + ov.dy, maxX: b.maxX + ov.dx, maxY: b.maxY + ov.dy }
-          : b;
-        if (!boundsOverlap(shifted, view)) continue;
-        if (ov) {
-          ctx.save();
-          ctx.translate(ov.dx, ov.dy);
-          drawElement(ctx, el, dark);
-          ctx.restore();
-        } else {
-          drawElement(ctx, el, dark);
-        }
-      }
+    const drawContent = () => {
+      const ctx = contentCanvasRef.current?.getContext("2d");
+      if (ctx) paintContent(ctx, scene());
+    };
 
-      if (pendingRef.current) drawElement(ctx, pendingRef.current, dark, false);
-
-      for (const pres of presencesRef.current) {
-        if (pres.liveStroke) drawLiveStroke(ctx, pres.liveStroke, dark);
-      }
-
-      if (store.selectedId) {
-        const el = elementsRef.current.find((e) => e._id === store.selectedId);
-        if (el && !hiddenRef.current.has(el._id)) {
-          const ov = overridesRef.current.get(el._id);
-          const b = elementBounds(el);
-          const pad = 6 / cam.zoom;
-          ctx.strokeStyle = "#1971c2";
-          ctx.lineWidth = 1.5 / cam.zoom;
-          ctx.setLineDash([6 / cam.zoom, 4 / cam.zoom]);
-          ctx.strokeRect(
-            b.minX - pad + (ov?.dx ?? 0), b.minY - pad + (ov?.dy ?? 0),
-            b.maxX - b.minX + pad * 2, b.maxY - b.minY + pad * 2
-          );
-          ctx.setLineDash([]);
-        }
-      }
-      ctx.restore();
-
-      // screen-space overlays
-      for (const pres of presencesRef.current) {
-        if (pres.cursor) {
-          const s = toScreen(pres.cursor.x, pres.cursor.y);
-          if (s.x > -60 && s.x < w + 60 && s.y > -60 && s.y < h + 60) {
-            drawRemoteCursor(ctx, s.x, s.y, pres.color, pres.name, w, h);
-          }
-        }
-      }
-      const screen = (x: number, y: number) => toScreen(x, y);
-      drawLaserTrail(ctx, localTrailRef.current, now, screen);
-      for (const trail of remoteTrailsRef.current.values()) {
-        drawLaserTrail(ctx, trail, now, screen);
-      }
-
-      if (store.tool === "eraser" && lastScreenRef.current && p.canDraw) {
-        const { x, y } = lastScreenRef.current;
-        ctx.strokeStyle = dark ? "rgba(255,255,255,0.6)" : "rgba(30,30,30,0.55)";
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(x, y, 8, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      if (store.tool === "laser" && lastScreenRef.current) {
-        const { x, y } = lastScreenRef.current;
-        ctx.fillStyle = "rgba(224,49,49,0.9)";
-        ctx.beginPath();
-        ctx.arc(x, y, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
+    const drawOverlay = (now: number) => {
+      const ctx = canvasRef.current?.getContext("2d");
+      if (!ctx) return;
+      const s = scene();
+      paintOverlay(ctx, s, now);
 
       // position text editor overlay
       const ed = editorRef.current;
       if (ed && editorDivRef.current && editorTaRef.current) {
-        const anchorX = ed.mode === "new-sticky" ? ed.x - STICKY_SIZE / 2 : ed.x;
-        const anchorY = ed.mode === "new-sticky" ? ed.y - STICKY_SIZE / 2 : ed.y;
-        const s = toScreen(anchorX, anchorY);
-        let ex = s.x;
-        let ey = s.y;
-        if (ed.mode === "new-text" || ed.mode === "new-sticky") {
-          const { w, h } = sizeRef.current;
-          const dw = editorDivRef.current.offsetWidth;
-          const dh = editorDivRef.current.offsetHeight;
-          ex = Math.min(Math.max(ex, 8), Math.max(8, w - dw - 8));
-          ey = Math.min(Math.max(ey, 8), Math.max(8, h - dh - 8));
-        }
-        editorDivRef.current.style.transform = `translate(${ex}px, ${ey}px)`;
+        const cam = camRef.current;
+        const div = editorDivRef.current;
+        const pos = editorPlacement(
+          ed, cam, sizeRef.current,
+          { w: div.offsetWidth, h: div.offsetHeight }
+        );
+        div.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
         const ta = editorTaRef.current;
         ta.style.fontSize = `${ed.fontSize * cam.zoom}px`;
         ta.style.lineHeight = "1.3";
@@ -1047,16 +1020,12 @@ export default function BoardCanvas(props: BoardCanvasProps) {
       }
     };
 
-    const isStickyEdit = (ed: EditorState) => {
-      const el = elementsRef.current.find((e) => e._id === ed.id);
-      return el?.type === "sticky";
-    };
-
-    raf = requestAnimationFrame(frame);
+    requestFrame();
     return () => {
       cancelAnimationFrame(raf);
       clearInterval(heartbeat);
       if (presenceTimerRef.current) clearTimeout(presenceTimerRef.current);
+      scheduleFrameRef.current = () => {};
       propsRef.current.apiRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1078,59 +1047,33 @@ export default function BoardCanvas(props: BoardCanvasProps) {
 
   return (
     <div ref={containerRef} className="absolute inset-0 overflow-hidden">
+      <canvas ref={contentCanvasRef} className="pointer-events-none absolute left-0 top-0 block" />
       <canvas
         ref={canvasRef}
-        className="block touch-none"
+        className="absolute left-0 top-0 block touch-none"
         style={{ cursor }}
         onPointerDown={onPointerDown}
+        onPointerEnter={refreshOrigin}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerCancel={onPointerCancel}
+        onPointerLeave={onPointerLeave}
         onDoubleClick={onDoubleClick}
         onContextMenu={(e) => e.preventDefault()}
       />
       {editor && (
-        <div ref={editorDivRef} className="absolute left-0 top-0 z-20 will-change-transform">
-          <textarea
-            ref={editorTaRef}
-            autoFocus
-            defaultValue={editor.value}
-            spellCheck={false}
-            placeholder={editor.mode === "new-sticky" ? "Write a note…" : "Type…"}
-            className={
-              stickyEditing
-                ? "block resize-none overflow-hidden rounded-[4px] border-0 shadow-lg outline-none placeholder:text-black/35"
-                : "block min-h-[1.4em] resize-none overflow-hidden rounded-sm bg-transparent outline-dashed outline-1 outline-offset-2 outline-sky-500/70 placeholder:opacity-40"
-            }
-            style={
-              stickyEditing
-                ? { background: editor.color, color: "#33322e", fontFamily: "'Roboto Variable', sans-serif" }
-                : {
-                    color: resolveColor(editor.color, isDarkTheme()),
-                    fontFamily: "'Roboto Variable', sans-serif",
-                  }
-            }
-            onFocus={(e) => {
-              const len = e.target.value.length;
-              e.target.setSelectionRange(len, len);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                editorCommittedRef.current = true;
-                closeEditor();
-              } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                commitEditor();
-              }
-              e.stopPropagation();
-            }}
-            onBlur={() => commitEditor()}
-          />
-          <div className="mt-1.5 w-fit whitespace-nowrap rounded-md border border-border bg-popover/95 px-2 py-0.5 text-[10px] font-medium text-muted-foreground shadow-sm">
-            Ctrl+Enter to save · Esc to cancel
-          </div>
-        </div>
+        <TextEditorOverlay
+          value={editor.value}
+          color={editor.color}
+          sticky={!!stickyEditing}
+          boxRef={editorDivRef}
+          textRef={editorTaRef}
+          onCommit={commitEditor}
+          onCancel={() => {
+            editorCommittedRef.current = true;
+            closeEditor();
+          }}
+        />
       )}
     </div>
   );
