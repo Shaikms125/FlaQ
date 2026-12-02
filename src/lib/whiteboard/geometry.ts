@@ -26,13 +26,37 @@ export function textLines(el: { text?: string }): string[] {
   return (el.text ?? "").split("\n");
 }
 
+export const FONT_STACK = "'Roboto Variable', ui-sans-serif, sans-serif";
+export const fontOf = (fontSize: number): string => `${fontSize}px ${FONT_STACK}`;
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (measureCtx) return measureCtx;
+  const canvas =
+    typeof OffscreenCanvas !== "undefined"
+      ? new OffscreenCanvas(1, 1)
+      : document.createElement("canvas");
+  measureCtx = canvas.getContext("2d") as CanvasRenderingContext2D | null;
+  return measureCtx;
+}
+
+/** Real glyph measurement. The old 0.58*fontSize/char guess mis-culled CJK/emoji. */
 export function measureTextElement(el: ElementInput): { w: number; h: number } {
   const fontSize = el.fontSize ?? 24;
   const lines = textLines(el);
-  let maxChars = 1;
-  for (const line of lines) maxChars = Math.max(maxChars, line.length);
+  const ctx = getMeasureCtx();
+  let w = 20;
+  if (ctx) {
+    ctx.font = fontOf(fontSize);
+    for (const line of lines) w = Math.max(w, ctx.measureText(line).width);
+  } else {
+    let maxChars = 1;
+    for (const line of lines) maxChars = Math.max(maxChars, line.length);
+    w = Math.max(20, maxChars * fontSize * 0.62);
+  }
   return {
-    w: Math.max(20, maxChars * fontSize * 0.58),
+    w: Math.ceil(w),
     h: Math.max(fontSize * 1.3, lines.length * fontSize * 1.3),
   };
 }
@@ -270,6 +294,20 @@ export function elementPath(el: ElementInput): Path2D {
   }
 }
 
+/** Break a word that cannot fit on its own line, so URLs wrap instead of squishing. */
+function hardBreak(ctx: CanvasRenderingContext2D, word: string, maxWidth: number, out: string[]): string {
+  let chunk = "";
+  for (const ch of word) {
+    if (chunk && ctx.measureText(chunk + ch).width > maxWidth) {
+      out.push(chunk);
+      chunk = ch;
+    } else {
+      chunk += ch;
+    }
+  }
+  return chunk;
+}
+
 export function wrapText(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -285,11 +323,13 @@ export function wrapText(
     let line = "";
     for (const word of words) {
       const candidate = line ? `${line} ${word}` : word;
-      if (ctx.measureText(candidate).width > maxWidth && line) {
-        out.push(line);
-        line = word;
-      } else {
+      if (ctx.measureText(candidate).width <= maxWidth) {
         line = candidate;
+      } else if (!line) {
+        line = hardBreak(ctx, word, maxWidth, out);
+      } else {
+        out.push(line);
+        line = ctx.measureText(word).width > maxWidth ? hardBreak(ctx, word, maxWidth, out) : word;
       }
     }
     out.push(line);
@@ -312,4 +352,137 @@ export function shiftElement(el: BoardElement, dx: number, dy: number): BoardEle
   if (el.x2 !== undefined) copy.x2 = el.x2 + dx;
   if (el.y2 !== undefined) copy.y2 = el.y2 + dy;
   return copy;
+}
+
+function samePoints(a: number[] | undefined, b: number[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function sameElement(a: BoardElement, b: BoardElement): boolean {
+  return (
+    a._id === b._id && a.type === b.type && a.clientId === b.clientId &&
+    a.createdBy === b.createdBy && a.createdAt === b.createdAt &&
+    a.color === b.color && a.strokeWidth === b.strokeWidth && a.opacity === b.opacity &&
+    a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h &&
+    a.x2 === b.x2 && a.y2 === b.y2 && a.text === b.text && a.fontSize === b.fontSize &&
+    samePoints(a.points, b.points)
+  );
+}
+
+/**
+ * Reuse previous object references for unchanged elements. Every render cache is
+ * keyed by object identity, so a fresh array of fresh objects from the sync layer
+ * would otherwise cold-miss all of them on every update.
+ */
+export function stabilizeElements(prev: BoardElement[], next: BoardElement[]): BoardElement[] {
+  if (prev === next || prev.length === 0) return next;
+  const byId = new Map<string, BoardElement>();
+  for (const e of prev) byId.set(e._id, e);
+  let identical = prev.length === next.length;
+  const out = next.map((e, i) => {
+    const old = byId.get(e._id);
+    const keep = old && sameElement(old, e) ? old : e;
+    if (keep !== prev[i]) identical = false;
+    return keep;
+  });
+  return identical ? prev : out;
+}
+
+/**
+ * Uniform grid hash over element bounds. Rebuilt once per sync, queried per
+ * pointer event, so hit-testing stops being O(elements x points).
+ */
+export class SpatialIndex {
+  private cells = new Map<number, Array<{ el: BoardElement; order: number }>>();
+  private oversized: Array<{ el: BoardElement; order: number }> = [];
+  private readonly size: number;
+  private readonly cols = 4096;
+
+  constructor(cellSize = 256) {
+    this.size = cellSize;
+  }
+
+  private key(cx: number, cy: number): number {
+    return (cy + 2048) * this.cols + (cx + 2048);
+  }
+
+  rebuild(elements: BoardElement[], skip?: Set<string>): void {
+    this.cells.clear();
+    this.oversized = [];
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (skip?.has(el._id)) continue;
+      const b = elementBounds(el);
+      const x0 = Math.floor(b.minX / this.size);
+      const x1 = Math.floor(b.maxX / this.size);
+      const y0 = Math.floor(b.minY / this.size);
+      const y1 = Math.floor(b.maxY / this.size);
+      const entry = { el, order: i };
+      // A board-spanning stroke would land in thousands of cells; scan it linearly instead.
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) {
+        this.oversized.push(entry);
+        continue;
+      }
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cy = y0; cy <= y1; cy++) {
+          const k = this.key(cx, cy);
+          const bucket = this.cells.get(k);
+          if (bucket) bucket.push(entry);
+          else this.cells.set(k, [entry]);
+        }
+      }
+    }
+  }
+
+  /** Candidates near a world point, topmost (highest order) first. */
+  query(x: number, y: number, tol: number): BoardElement[] {
+    const found = this.collect(
+      Math.floor((x - tol) / this.size),
+      Math.floor((x + tol) / this.size),
+      Math.floor((y - tol) / this.size),
+      Math.floor((y + tol) / this.size)
+    );
+    found.sort((a, b) => b.order - a.order);
+    return found.map((f) => f.el);
+  }
+
+  /** Everything overlapping a world rect, in paint order (bottom first). */
+  queryRect(rect: Bounds): BoardElement[] {
+    const found = this.collect(
+      Math.floor(rect.minX / this.size),
+      Math.floor(rect.maxX / this.size),
+      Math.floor(rect.minY / this.size),
+      Math.floor(rect.maxY / this.size)
+    );
+    found.sort((a, b) => a.order - b.order);
+    return found.map((f) => f.el);
+  }
+
+  private collect(
+    x0: number, x1: number, y0: number, y1: number
+  ): Array<{ el: BoardElement; order: number }> {
+    const seen = new Set<string>();
+    const found: Array<{ el: BoardElement; order: number }> = [];
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const bucket = this.cells.get(this.key(cx, cy));
+        if (!bucket) continue;
+        for (const entry of bucket) {
+          if (seen.has(entry.el._id)) continue;
+          seen.add(entry.el._id);
+          found.push(entry);
+        }
+      }
+    }
+    for (const entry of this.oversized) {
+      if (!seen.has(entry.el._id)) {
+        seen.add(entry.el._id);
+        found.push(entry);
+      }
+    }
+    return found;
+  }
 }

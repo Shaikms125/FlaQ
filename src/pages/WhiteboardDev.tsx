@@ -142,6 +142,10 @@ export default function WhiteboardDev() {
       elements={elements}
       presences={presences}
       me={ME}
+      canUndo={false}
+      canRedo={false}
+      onUndo={() => toast.info("Undo needs a live board in the dev sandbox")}
+      onRedo={() => toast.info("Redo needs a live board in the dev sandbox")}
       onCommit={onCommit}
       onMove={onMove}
       onDelete={onDelete}
