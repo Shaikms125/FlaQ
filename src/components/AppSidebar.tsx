@@ -99,11 +99,11 @@ export default function AppSidebar() {
       <SidebarHeader>
         <div className="flex items-center gap-2.5 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary shadow-xs">
-            <img src={logo} alt="FlaQ Logo" className="size-4 brightness-0 invert" />
+            <img src={logo} alt="Logo" className="size-4 brightness-0 invert" />
           </div>
           <div className="flex min-w-0 flex-col group-data-[collapsible=icon]:hidden">
             <span className="truncate text-sm leading-tight font-semibold tracking-tight">
-              FlaQ
+              Non-Linear Class
             </span>
             <span className="truncate text-xs leading-tight text-muted-foreground">
               Create, edit, and share
